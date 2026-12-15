@@ -111,7 +111,8 @@ class KeyView(
 
         onRelease = { behavior, isFromLongPress ->
             Timber.d("KeyView release: label=${key.getLabel()}, behavior=$behavior, fromLongPress=$isFromLongPress")
-            if (isFromLongPress && asrkbVoiceHoldController.isRunning() && isAsrkbVoiceLongPressAction(key.getAction(KeyBehavior.LONG_CLICK))) {
+            if (isFromLongPress && isAsrkbVoiceLongPressAction(key.getAction(KeyBehavior.LONG_CLICK))) {
+                // Always release the key, even if a pending recognition blocked this gesture.
                 asrkbVoiceHoldController.stopIfStarted()
                 setPressedState(false)
                 dismissPopupPreview()

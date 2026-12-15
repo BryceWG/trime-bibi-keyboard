@@ -5,7 +5,6 @@
 
 package com.osfans.trime.link
 
-import androidx.core.content.ContextCompat
 import com.osfans.trime.ime.core.TrimeInputMethodService
 
 /**
@@ -20,51 +19,43 @@ internal class AsrkbVoiceHoldSessionController(
     private val hideOverlay: () -> Unit,
     private val onSessionFinished: (() -> Unit)? = null,
 ) {
-    private var startedByController = false
+    private var finishGesture: (() -> Unit)? = null
 
-    fun isRunning(): Boolean = startedByController
+    private fun isRunning(): Boolean = finishGesture != null && finishGesture === VoiceOverlayUiBridge.onDone
 
     fun start() {
-        if (startedByController) return
+        if (isRunning()) return
+        if (AsrkbSpeechClient.isBusy()) {
+            if (!AsrkbSpeechClient.isHolding()) onSessionFinished?.invoke()
+            return
+        }
 
-        val executor = ContextCompat.getMainExecutor(service)
         showOverlay()
-        startedByController = true
 
-        VoiceOverlayUiBridge.onRecordingStarted = {
-            executor.execute {
-                startWave()
-            }
-        }
-        VoiceOverlayUiBridge.onAmplitude = { amplitude ->
-            executor.execute {
-                updateAmplitude(amplitude)
-            }
-        }
-        VoiceOverlayUiBridge.onDone = {
-            startedByController = false
-            executor.execute {
-                hideOverlay()
-                onSessionFinished?.invoke()
-            }
-            VoiceOverlayUiBridge.clear()
-        }
-
+        // The client delivers these on Main after validating the session.
+        VoiceOverlayUiBridge.onRecordingStarted = startWave
+        VoiceOverlayUiBridge.onAmplitude = updateAmplitude
+        finishGesture = ::finish
+        VoiceOverlayUiBridge.onDone = finishGesture
         AsrkbSpeechClient.startHoldSession(service)
     }
 
     fun stopIfStarted() {
-        if (!startedByController) return
+        if (!isRunning()) return
         stop()
     }
 
     fun stop() {
-        startedByController = false
-        hideOverlay()
-        VoiceOverlayUiBridge.clear()
-        onSessionFinished?.invoke()
+        finish()
         if (AsrkbSpeechClient.isHolding()) {
             AsrkbSpeechClient.stopHoldSession()
         }
+    }
+
+    private fun finish() {
+        finishGesture = null
+        VoiceOverlayUiBridge.clear()
+        hideOverlay()
+        onSessionFinished?.invoke()
     }
 }
