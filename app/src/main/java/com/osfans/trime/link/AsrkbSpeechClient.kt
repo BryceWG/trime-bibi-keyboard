@@ -28,6 +28,7 @@ import com.osfans.trime.util.toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import timber.log.Timber
@@ -41,29 +42,14 @@ object AsrkbSpeechClient {
     private var connection: ServiceConnection? = null
     private var remote: IBinder? = null
     private var callbackBinder: IBinder? = null
-    private var sessionId: Int = -1
-    private var currentState: Int = STATE_IDLE
-    @Volatile
-    private var holding: Boolean = false
-        set(value) {
-            if (field == value) return
-            field = value
-            val listener = onHoldingChanged ?: return
-            runCatching { listener.invoke(value) }
-                .onFailure { Timber.w(it, "onHoldingChanged failed") }
-        }
+    private var active: AsrkbSpeechSession? = null
+    private var finishTimeout: Job? = null
     private var ctxRef: TrimeInputMethodService? = null
     private var audioJob: Job? = null
     private var audioRecord: AudioRecord? = null
     private val recordingAudioFocusOwner = AsrkbRecordingAudioFocusSessionOwner()
-    private var hasPcmFrame: Boolean = false
     private val editorGeneration = AsrkbEditorGenerationTracker()
-    private var sessionEditorGeneration: Long = 0L
-    private var editorInputType: Int = 0
-    private var editorImeOptions: Int = 0
-    private var targetInputConnection: InputConnection? = null
     private var initialInputContext: AsrkbCursorSnapshot? = null
-    private var correctionReportingEnabled: Boolean = false
     private val correctionTracker = AsrkbCorrectionTracker()
     private var correctionJob: Job? = null
     private var editorEventJob: Job? = null
@@ -71,36 +57,50 @@ object AsrkbSpeechClient {
     private val negotiationGate = AsrkbNegotiationGate()
 
     fun startHoldSession(service: TrimeInputMethodService) {
-        if (bound && remote != null && sessionId > 0) {
-            if (!holding) {
-                Timber.w("Reset stale session before starting new hold (state=$currentState)")
-                val report = takeCorrectionReport("next_session")
-                if (report != null && dispatchEditReport(report) { startHoldSession(service) }) return
-                unbind(clearUi = false)
-            } else {
-                return
+        if (isBusy()) return
+
+        // A correction report can outlive the gesture that requested the next session.
+        val owner = AsrkbSpeechSession(editorGeneration.currentGeneration, service.currentInputConnection)
+        if (active != null) {
+            val report = takeCorrectionReport("next_session")
+            val gesture = VoiceOverlayUiBridge.onDone
+            if (report != null) {
+                val dispatched = dispatchEditReport(report) {
+                    if (gesture == null || gesture !== VoiceOverlayUiBridge.onDone) return@dispatchEditReport
+                    if (owner.canWrite(editorGeneration.currentGeneration, service.currentInputConnection)) {
+                        startHoldSession(service)
+                    } else {
+                        gesture()
+                    }
+                }
+                if (dispatched) return
             }
+            unbind(clearUi = false)
         }
 
-        cancelNegotiation()
+        active = owner
         ctxRef = service
-        holding = true
-        hasPcmFrame = false
-        sessionEditorGeneration = editorGeneration.currentGeneration
-        prepareInputTarget(service)
+        notifyHoldingChanged(true)
+        val info = service.currentInputEditorInfo
+        val inputType = info.inputType
+        val imeOptions = info.imeOptions
 
         val conn =
             object : ServiceConnection {
                 override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                    if (active !== owner || !isHolding()) return
                     val ctx = ctxRef ?: return
-                    if (!holding) {
-                        Timber.w("Service connected but session is no longer holding; ignore")
-                        unbind()
-                        return
-                    }
                     try {
                         val b = binder ?: throw IllegalStateException("no binder")
                         remote = b
+
+                        // The service may call us synchronously *before* returning the ID.
+                        // Always enqueue and re-check ownership on Main, never Main.immediate.
+                        fun deliver(id: Int, action: () -> Unit) {
+                            ctx.lifecycleScope.launch(Dispatchers.Main) {
+                                if (owner.accepts(active, id)) action()
+                            }
+                        }
 
                         val cbBinder =
                             object : Binder() {
@@ -114,49 +114,52 @@ object AsrkbSpeechClient {
                                         when (code) {
                                             CB_onState -> {
                                                 data.enforceInterface(DESCRIPTOR_CB)
-                                                data.readInt()
-                                                val s = data.readInt()
+                                                data.readInt() // session ID
+                                                data.readInt() // remote state is not the local recording lifecycle
                                                 data.readString()
-                                                currentState = s
                                                 reply?.writeNoException()
                                                 true
                                             }
                                             CB_onPartial -> {
                                                 data.enforceInterface(DESCRIPTOR_CB)
-                                                data.readInt()
+                                                val id = data.readInt()
                                                 val text = data.readString() ?: ""
-                                                ctx.lifecycleScope.launch {
-                                                    ctx.currentInputConnection?.setComposingText(text, 1)
+                                                deliver(id) {
+                                                    val connection = ctx.currentInputConnection
+                                                    if (owner.canWrite(editorGeneration.currentGeneration, connection)) {
+                                                        connection?.setComposingText(text, 1)
+                                                    }
                                                 }
                                                 reply?.writeNoException()
                                                 true
                                             }
                                             CB_onFinal -> {
                                                 data.enforceInterface(DESCRIPTOR_CB)
-                                                val callbackSessionId = data.readInt()
+                                                val id = data.readInt()
                                                 val text = data.readString() ?: ""
-                                                ctx.lifecycleScope.launch {
-                                                    ctx.commitText(text)
-                                                    startCorrectionObservation(ctx, callbackSessionId, text)
-                                                }
+                                                deliver(id) { handleFinal(ctx, owner, text) }
                                                 reply?.writeNoException()
                                                 true
                                             }
                                             CB_onError -> {
                                                 data.enforceInterface(DESCRIPTOR_CB)
-                                                data.readInt()
+                                                val id = data.readInt()
                                                 val codeVal = data.readInt()
                                                 val msg = data.readString()
-                                                toast(ctx, mapCallbackError(ctx, codeVal, msg))
-                                                unbind()
+                                                deliver(id) {
+                                                    toast(ctx, mapCallbackError(ctx, codeVal, msg))
+                                                    unbind()
+                                                }
                                                 reply?.writeNoException()
                                                 true
                                             }
                                             CB_onAmplitude -> {
                                                 data.enforceInterface(DESCRIPTOR_CB)
-                                                data.readInt()
+                                                val id = data.readInt()
                                                 val amp = data.readFloat()
-                                                runCatching { VoiceOverlayUiBridge.onAmplitude?.invoke(amp) }
+                                                deliver(id) {
+                                                    if (isHolding()) VoiceOverlayUiBridge.onAmplitude?.invoke(amp)
+                                                }
                                                 reply?.writeNoException()
                                                 true
                                             }
@@ -202,12 +205,12 @@ object AsrkbSpeechClient {
                             toast(ctx, mapStartError(ctx, sid))
                             unbind()
                         } else {
-                            sessionId = sid
-                            currentState = STATE_RECORDING
-                            val generation = sessionEditorGeneration
-                            val inputConnection = targetInputConnection
-                            val inputType = editorInputType
-                            val imeOptions = editorImeOptions
+                            owner.sessionId = sid
+                            val generation = owner.generation
+                            val inputConnection = ctx.currentInputConnection?.takeIf {
+                                owner.canWrite(editorGeneration.currentGeneration, it) &&
+                                    AsrkbEditorPrivacy.isEligible(inputType, imeOptions)
+                            }
                             val token = negotiationGate.begin(sid, generation, inputConnection)
                             negotiationJob = ctx.lifecycleScope.launch {
                                 var negotiatedContext: AsrkbCursorSnapshot? = null
@@ -227,12 +230,11 @@ object AsrkbSpeechClient {
                                         }
                                     },
                                     continueOriginalAsr = {
-                                        if (negotiationGate.isCurrent(token)) startAudioStreaming(ctx)
+                                        if (negotiationGate.isCurrent(token)) startAudioStreaming(ctx, owner, b)
                                     }
                                 )
                                 if (negotiationGate.isCurrent(token)) {
-                                    initialInputContext = negotiatedContext
-                                    correctionReportingEnabled = correctionEnabled
+                                    initialInputContext = negotiatedContext.takeIf { correctionEnabled }
                                 }
                             }
                         }
@@ -244,7 +246,7 @@ object AsrkbSpeechClient {
                 }
 
                 override fun onServiceDisconnected(name: ComponentName?) {
-                    unbind()
+                    if (active === owner) unbind()
                 }
             }
 
@@ -270,16 +272,39 @@ object AsrkbSpeechClient {
     }
 
     fun stopHoldSession() {
-        if (!holding) return
-        holding = false
+        val owner = active ?: return
+        val scope = ctxRef?.lifecycleScope ?: return
+        if (!owner.beginFinish()) return
+        notifyHoldingChanged(false)
+        cancelNegotiation()
+        val writer = audioJob
+        stopAudioStreaming()
+        runCatching { VoiceOverlayUiBridge.onDone?.invoke() }
 
-        when (currentState) {
-            STATE_RECORDING, STATE_PROCESSING -> if (hasPcmFrame) finishPcmSession() else cancelAndUnbind()
-            else -> cancelAndUnbind()
+        // finishPcm only closes the audio stream. Keep this binding until final/error,
+        // including when Android finishes or replaces the original input meanwhile.
+        finishTimeout = scope.launch {
+            delay(FINAL_TIMEOUT_MS)
+            if (active === owner && owner.phase == AsrkbSpeechSession.Phase.Finishing) {
+                Timber.w("Timed out waiting for ASRKB final")
+                unbind()
+            }
+        }
+        scope.launch {
+            writer?.join()
+            if (active !== owner || owner.phase != AsrkbSpeechSession.Phase.Finishing) return@launch
+            if (owner.hasPcmFrame) finishPcmSession() else cancelAndUnbind()
         }
     }
 
-    fun isHolding(): Boolean = holding
+    fun isHolding() = active?.phase == AsrkbSpeechSession.Phase.Holding
+
+    internal fun isBusy() = active?.blocksNewSession == true
+
+    private fun notifyHoldingChanged(holding: Boolean) {
+        runCatching { onHoldingChanged?.invoke(holding) }
+            .onFailure { Timber.w(it, "onHoldingChanged failed") }
+    }
 
     internal fun onServiceDestroyed(service: TrimeInputMethodService) {
         if (ctxRef !== service) return
@@ -292,6 +317,10 @@ object AsrkbSpeechClient {
     }
 
     private fun unbind(clearUi: Boolean = true) {
+        val wasHolding = isHolding()
+        active = null
+        finishTimeout?.cancel()
+        finishTimeout = null
         if (clearUi) {
             runCatching { VoiceOverlayUiBridge.onDone?.invoke() }
             VoiceOverlayUiBridge.clear()
@@ -318,29 +347,21 @@ object AsrkbSpeechClient {
         bound = false
         connection = null
         remote = null
-        sessionId = -1
-        currentState = STATE_IDLE
-        holding = false
         ctxRef = null
-        hasPcmFrame = false
-        correctionReportingEnabled = false
-        targetInputConnection = null
+        if (wasHolding) notifyHoldingChanged(false)
         initialInputContext = null
     }
 
     private fun finishPcmSession() {
         val b = remote ?: return
-        val sid = sessionId
-        if (sid <= 0) return
-
-        stopAudioStreaming()
+        val sid = active?.sessionId ?: return
 
         val data = Parcel.obtain()
         val reply = Parcel.obtain()
         try {
             data.writeInterfaceToken(DESCRIPTOR_SVC)
             data.writeInt(sid)
-            b.transact(TRANSACTION_finishPcm, data, reply, 0)
+            check(b.transact(TRANSACTION_finishPcm, data, reply, 0))
             reply.readException()
         } catch (t: Throwable) {
             Timber.w(t, "finishPcmSession failed")
@@ -361,10 +382,8 @@ object AsrkbSpeechClient {
 
     private fun cancelSession() {
         val b = remote ?: return
-        val sid = sessionId
+        val sid = active?.sessionId ?: return
         if (sid <= 0) return
-
-        stopAudioStreaming()
 
         val data = Parcel.obtain()
         val reply = Parcel.obtain()
@@ -387,25 +406,6 @@ object AsrkbSpeechClient {
                 Timber.w(t, "reply.recycle failed")
             }
         }
-    }
-
-    private fun prepareInputTarget(service: TrimeInputMethodService) {
-        correctionReportingEnabled = false
-        correctionTracker.cancel()
-        correctionJob?.cancel()
-        correctionJob = null
-        val info = service.currentInputEditorInfo
-        editorInputType = info.inputType
-        editorImeOptions = info.imeOptions
-        if (sessionEditorGeneration <= 0L ||
-            !AsrkbEditorPrivacy.isEligible(editorInputType, editorImeOptions)
-        ) {
-            targetInputConnection = null
-            initialInputContext = null
-            return
-        }
-        targetInputConnection = service.currentInputConnection
-        initialInputContext = null
     }
 
     private fun queryInputRequirements(binder: IBinder, sid: Int): Int? {
@@ -436,38 +436,36 @@ object AsrkbSpeechClient {
         return inputContext.takeIf { attached }
     }
 
-    private fun startCorrectionObservation(
-        service: TrimeInputMethodService,
-        callbackSessionId: Int,
-        finalText: String
-    ) {
-        stopAudioStreaming()
-        runCatching { VoiceOverlayUiBridge.onDone?.invoke() }
-        VoiceOverlayUiBridge.clear()
-        holding = false
-        currentState = STATE_IDLE
-        val connection = targetInputConnection
+    private fun handleFinal(service: TrimeInputMethodService, owner: AsrkbSpeechSession, finalText: String) {
+        val wasHolding = isHolding()
+        val committed = owner.commitFinal(editorGeneration.currentGeneration, service.currentInputConnection) {
+            service.commitVoiceText(it, finalText)
+        }
+        if (active !== owner) return
+        if (wasHolding && !isHolding()) notifyHoldingChanged(false)
         val initial = initialInputContext
-        if (!correctionReportingEnabled || callbackSessionId != sessionId || connection == null || initial == null) {
-            unbind(clearUi = false)
+        if (!committed || initial == null) {
+            unbind()
             return
         }
 
+        finishTimeout?.cancel()
+        finishTimeout = null
+        cancelNegotiation()
+        stopAudioStreaming()
+
+        runCatching { VoiceOverlayUiBridge.onDone?.invoke() }
+        VoiceOverlayUiBridge.clear()
+
         correctionJob = service.lifecycleScope.launch {
             delay(COMMIT_VERIFY_DELAY_MS)
-            if (service.currentInputConnection !== connection ||
-                editorGeneration.currentGeneration != sessionEditorGeneration
-            ) {
-                unbind(clearUi = false)
-                return@launch
-            }
-            val committed = withContext(Dispatchers.IO) { captureInputContext(connection) }
-            if (committed == null || !correctionTracker.start(
-                    sessionId = callbackSessionId,
-                    generation = sessionEditorGeneration,
+            val afterCommit = captureCorrectionContext(service, owner)
+            if (afterCommit == null || !correctionTracker.start(
+                    sessionId = owner.sessionId,
+                    generation = owner.generation,
                     initial = initial,
                     finalText = finalText,
-                    committed = committed,
+                    committed = afterCommit,
                     nowMs = SystemClock.uptimeMillis()
                 )
             ) {
@@ -475,42 +473,43 @@ object AsrkbSpeechClient {
                 return@launch
             }
 
-            while (true) {
+            while (correctionTracker.isActive()) {
                 delay(CORRECTION_POLL_MS)
-                if (ctxRef !== service ||
-                    service.currentInputConnection !== connection ||
-                    editorGeneration.currentGeneration != sessionEditorGeneration
-                ) {
-                    val report = correctionTracker.finishLast(sessionEditorGeneration, "finish_input")
-                    if (report != null && dispatchEditReport(report)) return@launch
-                    unbind(clearUi = false)
-                    return@launch
-                }
-                val snapshot = withContext(Dispatchers.IO) { captureInputContext(connection) }
+                val snapshot = captureCorrectionContext(service, owner)
                 if (snapshot == null) {
-                    val report = correctionTracker.finishLast(sessionEditorGeneration, "finish_input")
+                    val report = correctionTracker.finishLast(owner.generation, "finish_input")
                     if (report != null && dispatchEditReport(report)) return@launch
                     unbind(clearUi = false)
                     return@launch
                 }
-                val report = correctionTracker.update(
-                    generation = sessionEditorGeneration,
-                    snapshot = snapshot,
-                    nowMs = SystemClock.uptimeMillis()
-                ) ?: continue
-                if (!dispatchEditReport(report)) unbind(clearUi = false)
-                return@launch
+                updateCorrection(owner, snapshot)
             }
         }
     }
 
+    private suspend fun captureCorrectionContext(
+        service: TrimeInputMethodService,
+        owner: AsrkbSpeechSession
+    ): AsrkbCursorSnapshot? {
+        val connection = service.currentInputConnection ?: return null
+        if (!owner.canWrite(editorGeneration.currentGeneration, connection)) return null
+        val snapshot = withContext(Dispatchers.IO) { captureInputContext(connection) }
+        // Restarting an editor can replace its connection without changing the generation.
+        return snapshot?.takeIf {
+            active === owner && owner.canWrite(editorGeneration.currentGeneration, service.currentInputConnection)
+        }
+    }
+
     private fun takeCorrectionReport(reason: String): AsrkbCorrectionReport? {
-        if (!correctionReportingEnabled) return null
-        val snapshot = targetInputConnection?.let(::captureInputContext)
+        val owner = active ?: return null
+        if (!correctionTracker.isActive()) return null
+        val snapshot = ctxRef?.currentInputConnection
+            ?.takeIf { owner.canWrite(editorGeneration.currentGeneration, it) }
+            ?.let(::captureInputContext)
         return if (snapshot != null) {
-            correctionTracker.finish(sessionEditorGeneration, snapshot, reason)
+            correctionTracker.finish(owner.generation, snapshot, reason)
         } else {
-            correctionTracker.finishLast(sessionEditorGeneration, reason)
+            correctionTracker.finishLast(owner.generation, reason)
         }
     }
 
@@ -520,75 +519,68 @@ object AsrkbSpeechClient {
     ) {
         val previous = editorGeneration.currentGeneration
         val current = editorGeneration.onStartInput(info.asAsrkbEditorIdentity(), restarting)
-        if (current == previous) return
-        if (bound) {
-            val report = takeCorrectionReport("next_session")
-            if (report != null && dispatchEditReport(report)) return
-            cancelAndUnbind()
-            return
-        }
-        cancelNegotiation()
-        correctionTracker.cancel()
-        correctionJob?.cancel()
-        editorEventJob?.cancel()
-        correctionReportingEnabled = false
-        targetInputConnection = null
-        initialInputContext = null
+        if (current != previous) onInputTargetLost("next_session")
     }
 
     internal fun onFinishInput() {
-        val report = takeCorrectionReport("finish_input")
-        val dispatched = report?.let(::dispatchEditReport) == true
-        cancelNegotiation()
         editorGeneration.onFinishInput()
-        correctionTracker.cancel()
-        correctionJob?.cancel()
-        editorEventJob?.cancel()
-        if (!dispatched && !holding && bound) unbind(clearUi = false)
+        onInputTargetLost("finish_input")
+    }
+
+    private fun onInputTargetLost(reason: String) {
+        active?.onInputTargetLost(::stopHoldSession) {
+            val report = takeCorrectionReport(reason)
+            if (report == null || !dispatchEditReport(report)) unbind()
+        }
     }
 
     internal fun onEditorAction() {
-        val report = takeCorrectionReport("editor_action") ?: return
-        if (!dispatchEditReport(report)) unbind(clearUi = false)
+        if (!correctionTracker.isActive()) return
+        val report = takeCorrectionReport("editor_action")
+        if (report == null || !dispatchEditReport(report)) unbind(clearUi = false)
     }
 
     internal fun onEditorEvent(service: TrimeInputMethodService) {
-        if (!correctionTracker.isActive() ||
-            editorGeneration.currentGeneration != sessionEditorGeneration
-        ) {
-            return
-        }
-        val connection = targetInputConnection ?: return
-        val generation = sessionEditorGeneration
-        val binder = remote ?: return
-        if (service.currentInputConnection !== connection) return
+        val owner = active ?: return
+        if (!correctionTracker.isActive()) return
         editorEventJob?.cancel()
-        editorEventJob = service.lifecycleScope.launch(Dispatchers.IO) {
-            val snapshot = captureInputContext(connection) ?: return@launch
-            val report = correctionTracker.update(
-                generation = generation,
-                snapshot = snapshot,
-                nowMs = SystemClock.uptimeMillis()
-            ) ?: return@launch
-            reportEdit(binder, report)
-            withContext(Dispatchers.Main) { unbind(clearUi = false) }
+        editorEventJob = service.lifecycleScope.launch {
+            val snapshot = captureCorrectionContext(service, owner) ?: return@launch
+            updateCorrection(owner, snapshot)
         }
+    }
+
+    private fun updateCorrection(owner: AsrkbSpeechSession, snapshot: AsrkbCursorSnapshot) {
+        val report = correctionTracker.update(
+            generation = owner.generation,
+            snapshot = snapshot,
+            nowMs = SystemClock.uptimeMillis()
+        )
+        // Unchanged text also ends observation on timeout, but produces no report.
+        if (correctionTracker.isActive()) return
+        if (report == null || !dispatchEditReport(report)) unbind(clearUi = false)
     }
 
     private fun dispatchEditReport(
         report: AsrkbCorrectionReport,
         afterUnbind: () -> Unit = {}
     ): Boolean {
+        val owner = active ?: return false
         val binder = remote ?: return false
         val scope = ctxRef?.lifecycleScope ?: return false
+        // A late poll must not unbind while the report is handing off to the next gesture.
+        correctionJob?.cancel()
+        editorEventJob?.cancel()
         launchAsrkbEditReport(
             scope = scope,
             report = report,
             submit = { reportEdit(binder, it) },
             onComplete = {
                 scope.launch(Dispatchers.Main) {
-                    if (remote === binder) unbind(clearUi = false)
-                    afterUnbind()
+                    if (active === owner) {
+                        unbind(clearUi = false)
+                        afterUnbind()
+                    }
                 }
             }
         )
@@ -654,7 +646,7 @@ object AsrkbSpeechClient {
         }
     }
 
-    private fun startAudioStreaming(service: TrimeInputMethodService) {
+    private fun startAudioStreaming(service: TrimeInputMethodService, owner: AsrkbSpeechSession, binder: IBinder) {
         stopAudioStreaming()
 
         val permGranted =
@@ -707,78 +699,51 @@ object AsrkbSpeechClient {
                         runCatching { rec.release() }
                         return null
                     }
-                    return rec
+                    if (isActive) {
+                        try {
+                            rec.startRecording()
+                            return rec
+                        } catch (t: Throwable) {
+                            Timber.w(t, "AudioRecord start failed (source=$source)")
+                        }
+                    }
+                    runCatching { rec.release() }
+                    return null
                 }
 
-                fun toastAndUnbind() {
-                    service.lifecycleScope.launch {
+                val rec = createAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                    ?: createAudioRecord(MediaRecorder.AudioSource.MIC)
+                if (rec == null) {
+                    withContext(Dispatchers.Main) {
                         toast(service, service.getString(R.string.asrkb_err_audio_record_failed))
                         unbind()
                     }
-                }
-
-                var usedSource = MediaRecorder.AudioSource.VOICE_RECOGNITION
-                var rec = createAudioRecord(usedSource) ?: run {
-                    usedSource = MediaRecorder.AudioSource.MIC
-                    createAudioRecord(usedSource)
-                }
-                if (rec == null) {
-                    toastAndUnbind()
                     return@launch
                 }
 
-                audioRecord = rec
+                // Only this job reads and releases its recorder. The main thread can stop
+                // a pending read, but cannot replace this job's binder, ID or audio source.
                 try {
-                    rec.startRecording()
-                } catch (t: Throwable) {
-                    if (usedSource == MediaRecorder.AudioSource.MIC) {
-                        Timber.e(t, "AudioRecord MIC failed")
-                        toastAndUnbind()
-                        return@launch
-                    }
-
-                    Timber.w(t, "AudioRecord start failed, fallback MIC")
-                    runCatching { rec.release() }.onFailure { e ->
-                        Timber.w(e, "AudioRecord release failed")
-                    }
-
-                    usedSource = MediaRecorder.AudioSource.MIC
-                    val micRec = createAudioRecord(usedSource)
-                    if (micRec == null) {
-                        toastAndUnbind()
-                        return@launch
-                    }
-                    audioRecord = micRec
-                    rec = micRec
-                    try {
-                        rec.startRecording()
-                    } catch (e: Throwable) {
-                        Timber.e(e, "AudioRecord MIC failed")
-                        toastAndUnbind()
-                        return@launch
-                    }
-                }
-
-                val chunk = ByteArray(chunkBytes)
-                var notifiedRecordingStarted = false
-                while (true) {
-                    if (sessionId <= 0 || remote == null) break
-                    val n =
-                        try {
-                            audioRecord?.read(chunk, 0, chunk.size) ?: -1
-                        } catch (_: Throwable) {
-                            -1
+                    withContext(Dispatchers.Main) { audioRecord = rec }
+                    val chunk = ByteArray(chunkBytes)
+                    while (isActive) {
+                        val n = runCatching { rec.read(chunk, 0, chunk.size) }.getOrDefault(-1)
+                        if (!isActive) break
+                        if (n < 0) {
+                            withContext(Dispatchers.Main) { stopHoldSession() }
+                            break
                         }
-                    if (n < 0) break
-                    if (n == 0) {
-                        delay(10)
-                        continue
+                        if (n == 0) {
+                            delay(10)
+                            continue
+                        }
+                        if (writePcmFrame(binder, owner.sessionId, chunk, n, sr, 1) && !owner.hasPcmFrame) {
+                            owner.hasPcmFrame = true
+                            withContext(Dispatchers.Main) { VoiceOverlayUiBridge.onRecordingStarted?.invoke() }
+                        }
                     }
-                    if (!notifiedRecordingStarted) {
-                        notifiedRecordingStarted = true
-                        runCatching { VoiceOverlayUiBridge.onRecordingStarted?.invoke() }
-                    }
-                    writePcmFrame(chunk, n, sr, 1)
+                } finally {
+                    runCatching { rec.release() }.onFailure { Timber.w(it, "AudioRecord release failed") }
                 }
             }
     }
@@ -798,11 +763,6 @@ object AsrkbSpeechClient {
                 rec.stop()
             } catch (t: Throwable) {
                 Timber.w(t, "AudioRecord stop failed")
-            }
-            try {
-                rec.release()
-            } catch (t: Throwable) {
-                Timber.w(t, "AudioRecord release failed")
             }
             audioRecord = null
         }
@@ -824,7 +784,7 @@ object AsrkbSpeechClient {
             AsrkbRecordingAudioFocusController(service) { loss ->
                 Timber.w("ASRKB recording audio focus lost: $loss")
                 executor.execute {
-                    if (recordingAudioFocusOwner.owns(controller) && holding) {
+                    if (recordingAudioFocusOwner.owns(controller) && isHolding()) {
                         stopHoldSession()
                     }
                 }
@@ -834,11 +794,7 @@ object AsrkbSpeechClient {
         }
     }
 
-    private fun writePcmFrame(buf: ByteArray, len: Int, sr: Int, ch: Int) {
-        val b = remote ?: return
-        val sid = sessionId
-        if (sid <= 0) return
-        if (len > 0) hasPcmFrame = true
+    private fun writePcmFrame(b: IBinder, sid: Int, buf: ByteArray, len: Int, sr: Int, ch: Int): Boolean {
 
         val data = Parcel.obtain()
         val reply = Parcel.obtain()
@@ -852,10 +808,12 @@ object AsrkbSpeechClient {
             }
             data.writeInt(sr)
             data.writeInt(ch)
-            b.transact(TRANSACTION_writePcm, data, reply, 0)
+            if (!b.transact(TRANSACTION_writePcm, data, reply, 0)) return false
             reply.readException()
+            return true
         } catch (t: Throwable) {
             Timber.w(t, "writePcm transact failed")
+            return false
         } finally {
             try {
                 data.recycle()
@@ -907,6 +865,7 @@ object AsrkbSpeechClient {
     private const val TRANSACTION_setInputContext = IBinder.FIRST_CALL_TRANSACTION + 10
     private const val TRANSACTION_reportEdit = IBinder.FIRST_CALL_TRANSACTION + 11
 
+    private const val FINAL_TIMEOUT_MS = 180_000L
     private const val COMMIT_VERIFY_DELAY_MS = 40L
     private const val CORRECTION_POLL_MS = 1_000L
 
@@ -916,9 +875,4 @@ object AsrkbSpeechClient {
     private const val CB_onFinal = IBinder.FIRST_CALL_TRANSACTION + 2
     private const val CB_onError = IBinder.FIRST_CALL_TRANSACTION + 3
     private const val CB_onAmplitude = IBinder.FIRST_CALL_TRANSACTION + 4
-
-    private const val STATE_IDLE = 0
-    private const val STATE_RECORDING = 1
-    private const val STATE_PROCESSING = 2
-    private const val STATE_ERROR = 3
 }

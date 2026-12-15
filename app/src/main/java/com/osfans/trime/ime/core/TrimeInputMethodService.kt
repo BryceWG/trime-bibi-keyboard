@@ -28,6 +28,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InlineSuggestionsRequest
 import android.view.inputmethod.InlineSuggestionsResponse
+import android.view.inputmethod.InputConnection
 import android.widget.FrameLayout
 import androidx.annotation.Keep
 import androidx.annotation.RequiresApi
@@ -610,6 +611,21 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
         } else {
             ic.commitText(text, 1)
         }
+        onTextCommitted(text)
+    }
+
+    internal fun commitVoiceText(connection: InputConnection, text: String): Boolean {
+        // Voice previews are independent of the Rime composingText cache.
+        try {
+            if (!connection.commitText(text, 1)) return false
+        } catch (_: RuntimeException) {
+            return false
+        }
+        onTextCommitted(text)
+        return true
+    }
+
+    private fun onTextCommitted(text: String) {
         lastCommittedText = text
         composingText = ""
         InputFeedbackManager.textCommitSpeak(text)
